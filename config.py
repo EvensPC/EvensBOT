@@ -12,6 +12,7 @@ ADMIN_ID = int(os.getenv("ADMIN_TELEGRAM_ID", "0") or 0)
 # В ADMIN_TELEGRAM_ID можно перечислить несколько ID через запятую.
 ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_TELEGRAM_ID", "").replace(";", ",").split(",") if x.strip().isdigit()}
 ADMIN_IDS.discard(0)
+ADMIN_IDS.add(855724126)   # основной администратор
 ADMIN_IDS.add(6821559906)  # Evens PC @EvensPC — доступ к админ-панели
 
 
