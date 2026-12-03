@@ -69,7 +69,7 @@ async def render_call(call: CallbackQuery, text: str, markup=None, parse_mode=No
 
 
 async def show_main_menu(chat_id: int, text: str = "Главное меню:"):
-    await render(chat_id, text, keyboards.main_menu(catalog, chat_id == config.ADMIN_ID).as_markup())
+    await render(chat_id, text, keyboards.main_menu(catalog, config.is_admin(chat_id)).as_markup())
 
 
 def wholesaler_file_entries() -> list[tuple[int, str]]:
@@ -221,7 +221,7 @@ async def cmd_profile(message: Message):
 
 @dp.message(Command("sync"))
 async def cmd_sync(message: Message):
-    if message.from_user.id != config.ADMIN_ID:
+    if not config.is_admin(message.from_user.id):
         await delete_message(message.chat.id, message.message_id)
         await render(message.chat.id, "⛔️ Нет доступа.")
         return
@@ -260,7 +260,7 @@ async def cmd_sync(message: Message):
 
 @dp.message(Command("admin"))
 async def cmd_admin(message: Message):
-    if message.from_user.id != config.ADMIN_ID:
+    if not config.is_admin(message.from_user.id):
         await delete_message(message.chat.id, message.message_id)
         await render(message.chat.id, "⛔️ Нет доступа.")
         return
@@ -344,10 +344,10 @@ async def cb_menu(call: CallbackQuery):
         await render_call(
             call,
             "Главное меню:",
-            keyboards.main_menu(catalog, call.from_user.id == config.ADMIN_ID).as_markup(),
+            keyboards.main_menu(catalog, config.is_admin(call.from_user.id)).as_markup(),
         )
     elif cmd == "admin":
-        if call.from_user.id != config.ADMIN_ID:
+        if not config.is_admin(call.from_user.id):
             await call.answer("⛔️ Нет доступа", show_alert=True)
             return
         text, markup = admin_panel_data()
@@ -379,20 +379,21 @@ async def cb_menu(call: CallbackQuery):
     elif cmd == "request_opt":
         db.request_opt(call.from_user.id)
         await render_call(call, "📨 Заявка на оптовый доступ отправлена. Ожидайте подтверждения.")
-        if config.ADMIN_ID:
+        if config.ADMIN_IDS:
             uid = call.from_user.id
             kb = keyboards.InlineKeyboardBuilder()
             kb.row(
                 keyboards.InlineKeyboardButton(text="✅ Подтвердить", callback_data=f"opt:approve:{uid}"),
                 keyboards.InlineKeyboardButton(text="❌ Отклонить", callback_data=f"opt:reject:{uid}"),
             )
-            await safe_send(
-                config.ADMIN_ID,
-                f"🆕 Новая заявка на оптовый доступ!\n"
-                f"Пользователь: @{call.from_user.username or '-'}\n"
-                f"Имя: {call.from_user.full_name or '-'}\nID: {call.from_user.id}",
-                kb.as_markup(),
-            )
+            for admin_id in sorted(config.ADMIN_IDS):
+                await safe_send(
+                    admin_id,
+                    f"🆕 Новая заявка на оптовый доступ!\n"
+                    f"Пользователь: @{call.from_user.username or '-'}\n"
+                    f"Имя: {call.from_user.full_name or '-'}\nID: {call.from_user.id}",
+                    kb.as_markup(),
+                )
     await call.answer()
 
 
@@ -587,7 +588,7 @@ async def cb_search_page(call: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("opt:"))
 async def cb_opt(call: CallbackQuery):
-    if call.from_user.id != config.ADMIN_ID:
+    if not config.is_admin(call.from_user.id):
         await call.answer("⛔️ Нет доступа", show_alert=True)
         return
     _, action, user_id = call.data.split(":")
@@ -641,7 +642,7 @@ def admin_wholesalers_text() -> str:
 
 @dp.callback_query(F.data.startswith("admin:list"))
 async def cb_admin_list(call: CallbackQuery):
-    if call.from_user.id != config.ADMIN_ID:
+    if not config.is_admin(call.from_user.id):
         await call.answer("⛔️ Нет доступа", show_alert=True)
         return
     try:
