@@ -1,3 +1,4 @@
+import hashlib
 import io
 import re
 from dataclasses import dataclass, field
@@ -57,6 +58,15 @@ class Catalog:
 
     def _register(self, cat: Category):
         cat.products.sort(key=_price_sort_key)
+        # Ключ зависит от пути категории, а не от позиции в таблице: после обновления
+        # прайса кнопки в старых сообщениях продолжают вести на те же категории.
+        base = "c" + hashlib.md5(cat.path.encode("utf-8")).hexdigest()[:10]
+        key = base
+        n = 2
+        while key in self._index:
+            key = f"{base}_{n}"
+            n += 1
+        cat.key = key
         self._index[cat.key] = cat
         for p in cat.products:
             self._product_cat[p.code] = cat

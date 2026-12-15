@@ -80,19 +80,43 @@ class _PostgresBackend:
                 return 0
             return value
 
+        original_sql = sql
         sql = sql.replace("?", "%s")
         mapped = tuple(_map(p) for p in params)
         try:
             return self._run(sql, mapped)
         except Exception as e:
-            # База могла перезапуститься (бесплатный тариф Render) — пробуем переподключиться.
-            logger.warning("PostgreSQL: ошибка запроса (%s), переподключаюсь…", e)
+            # База могла перезапуститься — пробуем переподключиться.
+            logger.warning("PostgreSQL: ошибка запроса (%s), пробую переподключиться…", e)
             try:
                 self._conn.close()
             except Exception:
                 pass
-            self._connect()
-            return self._run(sql, mapped)
+            try:
+                self._connect()
+                return self._run(sql, mapped)
+            except Exception as e2:
+                # База недоступна (например, бесплатный Postgres на Render истёк).
+                # Чтобы бот продолжал работать, временно переходим на SQLite.
+                _switch_to_sqlite(f"{type(e).__name__}: {e2}")
+                return _backend.execute(original_sql, params)
+
+
+_sqlite_fallback: _SqliteBackend | None = None
+
+
+def _switch_to_sqlite(reason: str):
+    """PostgreSQL перестал отвечать — переключаемся на SQLite, чтобы бот не «завис»."""
+    global _backend, DB_ERROR, _sqlite_fallback
+    DB_ERROR = reason
+    if _sqlite_fallback is None:
+        _sqlite_fallback = _SqliteBackend()
+    _backend = _sqlite_fallback
+    logger.error(
+        "PostgreSQL недоступен (%s). Переключаюсь на SQLite — роли оптовиков "
+        "будут сбрасываться при рестарте (список из wholesalers.txt продолжит работать).",
+        reason,
+    )
 
 
 if DATABASE_URL:
@@ -105,9 +129,11 @@ if DATABASE_URL:
             "роли оптовиков будут сбрасываться при рестарте.",
             DB_ERROR,
         )
-        _backend = _SqliteBackend()
+        _sqlite_fallback = _SqliteBackend()
+        _backend = _sqlite_fallback
 else:
-    _backend = _SqliteBackend()
+    _sqlite_fallback = _SqliteBackend()
+    _backend = _sqlite_fallback
 
 
 def _row_to_dict(row) -> dict | None:

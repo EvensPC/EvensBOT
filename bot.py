@@ -7,7 +7,7 @@ from html import escape
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
-from aiogram.types import BotCommand, CallbackQuery, Message
+from aiogram.types import BotCommand, CallbackQuery, ErrorEvent, Message
 
 import config
 import db
@@ -404,18 +404,25 @@ async def cb_category(call: CallbackQuery):
     if cat is None:
         await call.answer("Категория не найдена", show_alert=True)
         return
-    if cat.children:
-        await render_call(
-            call,
-            f"📁 {cat.path}\n\nВыберите подкатегорию:",
-            keyboards.category_menu(cat).as_markup(),
-        )
-    elif cat.products:
-        await show_products(call, cat)
-    else:
-        await call.answer("Здесь пока нет товаров", show_alert=True)
-        return
-    await call.answer()
+    try:
+        if cat.children:
+            await render_call(
+                call,
+                f"📁 {cat.path}\n\nВыберите подкатегорию:",
+                keyboards.category_menu(cat).as_markup(),
+            )
+        elif cat.products:
+            await show_products(call, cat)
+        else:
+            await call.answer("Здесь пока нет товаров", show_alert=True)
+            return
+        await call.answer()
+    except Exception as e:
+        logger.exception("Не удалось открыть категорию %s (%s): %s", key, cat.name, e)
+        try:
+            await call.answer(f"Ошибка при открытии категории: {type(e).__name__}", show_alert=True)
+        except Exception:
+            pass
 
 
 def _common_prefix_tokens(names: list[str]) -> list[str]:
@@ -652,6 +659,12 @@ async def cb_admin_list(call: CallbackQuery):
         text = f"⚠️ Ошибка базы данных:\n{type(e).__name__}: {e}"
     await render_call(call, text, keyboards.wholesalers_menu().as_markup())
     await call.answer()
+
+
+@dp.errors()
+async def on_error(event: ErrorEvent):
+    logger.exception("Необработанная ошибка при обработке обновления: %s", event.exception)
+    return True
 
 
 async def on_startup():
