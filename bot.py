@@ -103,13 +103,23 @@ def admin_panel_data():
         "⚙️ Админ-панель\n\n"
         f"👥 Оптовики: в файле {len(file_entries)}, в базе {in_base}"
     )
-    if not os.getenv("DATABASE_URL"):
+    storage_names = {
+        "google": "Google Таблица",
+        "postgresql": "PostgreSQL",
+        "sqlite": "SQLite (локальный файл)",
+    }
+    if db.DB_ERROR:
+        header += (
+            f"\n❌ Хранилище недоступно: {db.DB_ERROR}\n"
+            "Работаю на SQLite — роли сбрасываются при рестарте."
+        )
+    elif db.STORAGE == "sqlite":
         header += (
             "\n⚠️ База SQLite: после деплоя/рестарта роли сбрасываются. "
-            "Добавьте DATABASE_URL (PostgreSQL)."
+            "Подключите Google Таблицу (GOOGLE_SHEETS_ID) или PostgreSQL."
         )
-    elif db.DB_ERROR:
-        header += f"\n❌ PostgreSQL недоступен: {db.DB_ERROR}\nРаботаю на SQLite — роли сбрасываются."
+    else:
+        header += f"\n🗄 Хранилище: {storage_names.get(db.STORAGE, db.STORAGE)}"
     if not requests:
         return header + "\n\nНет заявок на оптовый доступ.", keyboards.admin_menu().as_markup()
     return header + "\n\nЗаявки на оптовый доступ:", keyboards.admin_panel(requests).as_markup()
@@ -232,12 +242,10 @@ async def cmd_sync(message: Message):
     try:
         granted = db.sync_wholesalers_from_file(str(config.WHOLESALERS_FILE))
         report = db.wholesaler_file_report(str(config.WHOLESALERS_FILE))
-        if os.getenv("DATABASE_URL") and not db.DB_ERROR:
-            db_line = "PostgreSQL"
-        elif db.DB_ERROR:
-            db_line = f"SQLite, ошибка PostgreSQL: {db.DB_ERROR}"
-        else:
-            db_line = "SQLite (роли сбрасываются при рестарте)"
+        storage_names = {"google": "Google Таблица", "postgresql": "PostgreSQL"}
+        db_line = storage_names.get(db.STORAGE, "SQLite (роли сбрасываются при рестарте)")
+        if db.DB_ERROR:
+            db_line = f"SQLite, ошибка хранилища: {db.DB_ERROR}"
         tail = (
             f"\n\nℹ️ {report['missing']} ID из файла ещё ни разу не открывали бота — "
             "доступ выдастся автоматически при первом /start."
@@ -669,9 +677,10 @@ async def on_error(event: ErrorEvent):
 
 async def on_startup():
     try:
-        logger.info("БД: %s", "PostgreSQL (DATABASE_URL)" if os.getenv("DATABASE_URL") else "SQLite (файл data/bot.db)")
+        storage_names = {"google": "Google Таблица", "postgresql": "PostgreSQL", "sqlite": "SQLite (файл data/bot.db)"}
+        logger.info("БД: %s", storage_names.get(db.STORAGE, db.STORAGE))
         if db.DB_ERROR:
-            logger.error("PostgreSQL недоступен, временно используется SQLite: %s", db.DB_ERROR)
+            logger.error("Основное хранилище недоступно, временно используется SQLite: %s", db.DB_ERROR)
         report = db.wholesaler_file_report(str(config.WHOLESALERS_FILE))
         if report["total"] == 0:
             logger.warning("Файл %s не найден или пуст — оптовые роли из файла не выдаются", config.WHOLESALERS_FILE)
@@ -695,7 +704,7 @@ async def _status(request):
     """Короткая диагностика без секретов: какая БД и сколько оптовиков видит бот."""
     return web.json_response(
         {
-            "db": "sqlite" if db.DB_ERROR else ("postgresql" if os.getenv("DATABASE_URL") else "sqlite"),
+            "db": "sqlite" if db.DB_ERROR else db.STORAGE,
             "db_error": db.DB_ERROR or None,
             "wholesalers_in_file": len(wholesaler_file_entries()),
             "wholesalers_in_db": len(db.wholesalers()),

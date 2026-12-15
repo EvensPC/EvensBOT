@@ -7,7 +7,13 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 DATABASE_URL = os.getenv("DATABASE_URL", "")
+GOOGLE_SHEETS_ID = os.getenv("GOOGLE_SHEETS_ID", "").strip()
+GOOGLE_SHEETS_TAB = (os.getenv("GOOGLE_SHEETS_TAB", "") or "users").strip()
+GOOGLE_CREDENTIALS_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON", "").strip()
+GOOGLE_CREDENTIALS_FILE = os.getenv("GOOGLE_CREDENTIALS_FILE", "").strip()
+
 DB_ERROR = ""
+STORAGE = ""  # "google" | "postgresql" | "sqlite"
 
 
 class _SqliteBackend:
@@ -99,41 +105,72 @@ class _PostgresBackend:
                 # База недоступна (например, бесплатный Postgres на Render истёк).
                 # Чтобы бот продолжал работать, временно переходим на SQLite.
                 _switch_to_sqlite(f"{type(e).__name__}: {e2}")
-                return _backend.execute(original_sql, params)
+                return _sqlite_backend.execute(original_sql, params)
 
 
-_sqlite_fallback: _SqliteBackend | None = None
+class _SqlStorage:
+    """Пользователи в SQL-базе (SQLite или PostgreSQL)."""
 
+    def __init__(self, backend):
+        self.b = backend
 
-def _switch_to_sqlite(reason: str):
-    """PostgreSQL перестал отвечать — переключаемся на SQLite, чтобы бот не «завис»."""
-    global _backend, DB_ERROR, _sqlite_fallback
-    DB_ERROR = reason
-    if _sqlite_fallback is None:
-        _sqlite_fallback = _SqliteBackend()
-    _backend = _sqlite_fallback
-    logger.error(
-        "PostgreSQL недоступен (%s). Переключаюсь на SQLite — роли оптовиков "
-        "будут сбрасываться при рестарте (список из wholesalers.txt продолжит работать).",
-        reason,
-    )
+    def get_user(self, user_id: int) -> dict | None:
+        row = self.b.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+        return _row_to_dict(row)
 
+    def user_ids(self) -> set[int]:
+        rows = self.b.execute("SELECT user_id FROM users").fetchall()
+        return {int(row["user_id"]) for row in rows}
 
-if DATABASE_URL:
-    try:
-        _backend = _PostgresBackend(DATABASE_URL)
-    except Exception as e:  # бот должен запуститься даже при недоступной БД
-        DB_ERROR = f"{type(e).__name__}: {e}"
-        logger.error(
-            "Не удалось подключиться к PostgreSQL (%s). Работаю на SQLite — "
-            "роли оптовиков будут сбрасываться при рестарте.",
-            DB_ERROR,
+    def all_users(self) -> list[dict]:
+        rows = self.b.execute("SELECT * FROM users ORDER BY user_id").fetchall()
+        return [_row_to_dict(row) for row in rows]
+
+    def upsert_user(self, user_id: int, username: str, full_name: str) -> dict:
+        self.b.execute(
+            """
+            INSERT INTO users (user_id, username, full_name)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET username = excluded.username,
+                                               full_name = excluded.full_name
+            """,
+            (user_id, username, full_name),
         )
-        _sqlite_fallback = _SqliteBackend()
-        _backend = _sqlite_fallback
-else:
-    _sqlite_fallback = _SqliteBackend()
-    _backend = _sqlite_fallback
+        row = self.get_user(user_id)
+        return dict(row) if row is not None else {
+            "user_id": user_id,
+            "username": username,
+            "full_name": full_name,
+            "role": "buyer",
+            "opt_requested": 0,
+        }
+
+    def set_role(self, user_id: int, role: str):
+        self.b.execute(
+            "UPDATE users SET role = ?, opt_requested = 0 WHERE user_id = ?", (role, user_id)
+        )
+
+    def request_opt(self, user_id: int):
+        self.b.execute("UPDATE users SET opt_requested = 1 WHERE user_id = ?", (user_id,))
+
+    def clear_opt_request(self, user_id: int):
+        self.b.execute("UPDATE users SET opt_requested = 0 WHERE user_id = ?", (user_id,))
+
+    def pending_requests(self) -> list[dict]:
+        rows = self.b.execute(
+            "SELECT * FROM users WHERE opt_requested = 1 AND role != 'wholesaler' ORDER BY user_id"
+        ).fetchall()
+        return [_row_to_dict(row) for row in rows]
+
+    def wholesalers(self) -> list[dict]:
+        rows = self.b.execute(
+            "SELECT * FROM users WHERE role = 'wholesaler' ORDER BY user_id"
+        ).fetchall()
+        return [_row_to_dict(row) for row in rows]
+
+    def users_count(self) -> int:
+        row = self.b.execute("SELECT COUNT(*) AS c FROM users").fetchone()
+        return int(row["c"]) if row is not None else 0
 
 
 def _row_to_dict(row) -> dict | None:
@@ -144,57 +181,108 @@ def _row_to_dict(row) -> dict | None:
     return row
 
 
-def get_user(user_id: int):
-    cur = _backend.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
-    return _row_to_dict(cur.fetchone())
+_sqlite_backend = _SqliteBackend()
+
+
+def _switch_to_sqlite(reason: str):
+    """Внешнее хранилище недоступно — переключаемся на SQLite, чтобы бот не «завис»."""
+    global _storage, DB_ERROR, STORAGE
+    DB_ERROR = reason
+    STORAGE = "sqlite"
+    _storage = _SqlStorage(_sqlite_backend)
+    logger.error(
+        "Хранилище недоступно (%s). Переключаюсь на SQLite — роли оптовиков будут "
+        "сбрасываться при рестарте (список из wholesalers.txt продолжит работать).",
+        reason,
+    )
+
+
+_storage = None
+
+if GOOGLE_SHEETS_ID:
+    try:
+        from sheets_store import SheetsStore
+
+        _storage = SheetsStore(
+            GOOGLE_SHEETS_ID,
+            GOOGLE_SHEETS_TAB,
+            GOOGLE_CREDENTIALS_JSON,
+            GOOGLE_CREDENTIALS_FILE,
+        )
+        STORAGE = "google"
+    except Exception as e:
+        DB_ERROR = f"{type(e).__name__}: {e}"
+        logger.error("Не удалось подключиться к Google Таблице (%s).", DB_ERROR)
+elif DATABASE_URL:
+    try:
+        _storage = _SqlStorage(_PostgresBackend(DATABASE_URL))
+        STORAGE = "postgresql"
+    except Exception as e:  # бот должен запуститься даже при недоступной БД
+        DB_ERROR = f"{type(e).__name__}: {e}"
+        logger.error(
+            "Не удалось подключиться к PostgreSQL (%s). Работаю на SQLite — "
+            "роли оптовиков будут сбрасываться при рестарте.",
+            DB_ERROR,
+        )
+
+if _storage is None:
+    _storage = _SqlStorage(_sqlite_backend)
+    STORAGE = "sqlite"
+
+
+def _call(method: str, *args):
+    """Вызов метода хранилища; при сбое переключаемся на SQLite и повторяем."""
+    try:
+        return getattr(_storage, method)(*args)
+    except Exception as e:
+        logger.exception("Ошибка хранилища %s.%s: %s", STORAGE, method, e)
+        _switch_to_sqlite(f"{type(e).__name__}: {e}")
+        return getattr(_storage, method)(*args)
+
+
+# ---------------- Пользователи ----------------
+
+def get_user(user_id: int) -> dict | None:
+    return _call("get_user", user_id)
 
 
 def upsert_user(user_id: int, username: str, full_name: str) -> dict:
-    _backend.execute(
-        """
-        INSERT INTO users (user_id, username, full_name)
-        VALUES (?, ?, ?)
-        ON CONFLICT(user_id) DO UPDATE SET username = excluded.username,
-                                           full_name = excluded.full_name
-        """,
-        (user_id, username, full_name),
-    )
-    row = get_user(user_id)
-    return dict(row) if row is not None else {"user_id": user_id, "username": username, "full_name": full_name}
+    return _call("upsert_user", user_id, username, full_name)
 
 
 def set_role(user_id: int, role: str):
-    _backend.execute("UPDATE users SET role = ?, opt_requested = 0 WHERE user_id = ?", (role, user_id))
+    return _call("set_role", user_id, role)
 
 
 def request_opt(user_id: int):
-    _backend.execute("UPDATE users SET opt_requested = 1 WHERE user_id = ?", (user_id,))
-
-
-def pending_requests() -> list[dict]:
-    rows = _backend.execute(
-        "SELECT * FROM users WHERE opt_requested = 1 AND role != 'wholesaler' ORDER BY user_id"
-    ).fetchall()
-    return [_row_to_dict(r) for r in rows]
-
-
-def wholesalers() -> list[dict]:
-    rows = _backend.execute(
-        "SELECT * FROM users WHERE role = 'wholesaler' ORDER BY user_id"
-    ).fetchall()
-    return [_row_to_dict(r) for r in rows]
-
-
-def users_count() -> int:
-    row = _backend.execute("SELECT COUNT(*) AS c FROM users").fetchone()
-    if row is None:
-        return 0
-    return int(row["c"])
+    return _call("request_opt", user_id)
 
 
 def clear_opt_request(user_id: int):
-    _backend.execute("UPDATE users SET opt_requested = 0 WHERE user_id = ?", (user_id,))
+    return _call("clear_opt_request", user_id)
 
+
+def pending_requests() -> list[dict]:
+    return _call("pending_requests")
+
+
+def wholesalers() -> list[dict]:
+    return _call("wholesalers")
+
+
+def users_count() -> int:
+    return _call("users_count")
+
+
+def user_ids() -> set[int]:
+    return _call("user_ids")
+
+
+def all_users() -> list[dict]:
+    return _call("all_users")
+
+
+# ---------------- Файл оптовиков ----------------
 
 def read_wholesaler_ids(path: str) -> set[int]:
     """Читает файл с ID оптовиков (по одному на строку, # — комментарий)."""
@@ -217,23 +305,19 @@ def read_wholesaler_ids(path: str) -> set[int]:
 def wholesaler_file_report(path: str) -> dict:
     """Сводка по файлу оптовиков: сколько ID в файле и сколько из них уже есть в базе."""
     ids = read_wholesaler_ids(path)
-    known = 0
-    for user_id in ids:
-        if get_user(user_id) is not None:
-            known += 1
+    known = len(ids & user_ids()) if ids else 0
     return {"total": len(ids), "known": known, "missing": len(ids) - known}
 
 
 def sync_wholesalers_from_file(path: str) -> list[int]:
-    """Читает файл с ID оптовиков (по одному на строку) и выдаёт роль, если такой пользователь есть.
-
-    Возвращает список ID, которым роль была выдана в этот раз.
-    """
+    """Выдаёт роль тем, кто есть в базе и указан в файле. Возвращает выданные ID."""
     ids = read_wholesaler_ids(path)
-
+    if not ids:
+        return []
+    users = {u["user_id"]: u for u in all_users()}
     granted = []
     for user_id in ids:
-        user = get_user(user_id)
+        user = users.get(user_id)
         if user is not None and user["role"] != "wholesaler":
             set_role(user_id, "wholesaler")
             granted.append(user_id)
